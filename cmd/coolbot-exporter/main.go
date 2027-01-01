@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -33,6 +34,12 @@ func main() {
 		// General options
 		interval = flag.Duration("interval", 15*time.Second, "Publish interval")
 		logLevel = flag.String("log-level", "info", "Log level (debug, info, warn, error)")
+
+		// Controller presence
+		profileRefresh = flag.Duration("profile-refresh", client.DefaultProfileRefresh,
+			"How often to re-read the controller's online status from the cloud (0 disables)")
+		staleAfter = flag.Duration("stale-after", 0,
+			"Treat a controller that has sent nothing for this long as offline (0 disables)")
 	)
 	flag.Parse()
 
@@ -95,7 +102,10 @@ func main() {
 	cb := client.New(*email, *password,
 		client.WithServer(*server),
 		client.WithLogger(logger),
+		client.WithProfileRefresh(*profileRefresh),
+		client.WithStaleAfter(*staleAfter),
 	)
+	exp := &exporter{cb: cb, pub: publisher, logger: logger}
 
 	// Set up context with signal handling
 	ctx, cancel := context.WithCancel(context.Background())
@@ -112,19 +122,14 @@ func main() {
 	}
 	defer cb.Close()
 
-	// Register callback for real-time updates
-	cb.OnUpdate(func(update client.DeviceUpdate) {
-		// Publish individual pin updates to MQTT immediately
-		if err := publisher.PublishSingle(update.PinName, update.Value); err != nil {
-			logger.Error("failed to publish update", "error", err, "pin", update.PinName)
-		} else {
-			logger.Debug("real-time update", "pin", update.PinName, "value", update.Value)
-		}
-	})
+	// Real-time pin updates, and online/offline transitions the moment
+	// they happen rather than at the next interval.
+	cb.OnUpdate(exp.onUpdate)
+	cb.OnStatusChange(exp.onStatusChange)
 
 	// Initial publish
 	logDevices(cb, logger)
-	publishMetrics(cb, publisher, logger)
+	exp.publishAll()
 
 	// Start periodic publish
 	ticker := time.NewTicker(*interval)
@@ -158,17 +163,18 @@ func main() {
 			}
 			backoff = 5 * time.Second
 			logDevices(cb, logger)
-			publishMetrics(cb, publisher, logger)
+			exp.publishAll()
 		}
 	}()
 
-	logger.Info("started", "interval", *interval, "mqtt_broker", *mqttBroker, "prefix", *mqttPrefix)
+	logger.Info("started", "interval", *interval, "mqtt_broker", *mqttBroker, "prefix", *mqttPrefix,
+		"profile_refresh", *profileRefresh, "stale_after", *staleAfter)
 
 	// Main loop
 	for {
 		select {
 		case <-ticker.C:
-			publishMetrics(cb, publisher, logger)
+			exp.publishAll()
 		case sig := <-sigCh:
 			logger.Info("received signal, shutting down", "signal", sig)
 			cancel()
@@ -181,7 +187,7 @@ func main() {
 // whether the cloud can reach them. `online=0` on the wire is this status.
 func logDevices(cb *client.Client, logger *slog.Logger) {
 	for _, dev := range cb.GetDevices() {
-		logger.Info("device", "id", dev.ID, "name", dev.Name, "cloud_status", dev.CloudStatus,
+		logger.Info("device", "id", dev.ID, "name", dev.Name, "cloud_status", dev.CloudStatus, "online", dev.Online(),
 			"status", dev.StatusWord, "firmware", dev.FirmwareVersion,
 			"room_temp", dev.RoomTemp, "set_point", dev.SetPoint, "heater_on", dev.HeaterOn)
 	}
@@ -196,27 +202,68 @@ var periodicPins = []int{
 	protocol.PinFinsSensorError, protocol.PinHeaterError, protocol.PinRSSI,
 }
 
-func publishMetrics(cb *client.Client, publisher *metrics.Publisher, logger *slog.Logger) {
-	for _, dev := range cb.GetDevices() {
+// readingsPublisher is the part of the MQTT publisher the exporter uses.
+type readingsPublisher interface {
+	PublishReadings(readings map[string]string) error
+	PublishSingle(attribute, value string) error
+}
+
+// exporter turns client state into publishes. Its lock makes "read the
+// state, publish it" one step: the interval ticker, the pin updates and the
+// status transitions come from different goroutines, and without it a tick
+// that read the state just before an offline transition could publish the
+// old readings after the online=0.
+type exporter struct {
+	mu     sync.Mutex
+	cb     *client.Client
+	pub    readingsPublisher
+	logger *slog.Logger
+}
+
+// publishAll publishes every device's periodic readings: only online=0 for
+// a device that is not online.
+func (e *exporter) publishAll() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, dev := range e.cb.GetDevices() {
 		readings := periodicReadings(dev)
 		if readings["online"] == "0" {
-			// The cloud says the controller is unreachable (or we are not
-			// connected to the cloud): say so, and say nothing else. The
-			// last-known values are not readings.
+			// The controller is unreachable (the cloud says so, it has gone
+			// silent, or we are not connected to the cloud): say so, and
+			// say nothing else. The last-known values are not readings.
 			readings = map[string]string{"online": "0"}
 		}
-		if err := publisher.PublishReadings(readings); err != nil {
-			logger.Error("failed to publish metrics", "error", err, "device", dev.Name)
+		if err := e.pub.PublishReadings(readings); err != nil {
+			e.logger.Error("failed to publish metrics", "error", err, "device", dev.Name)
 		}
 	}
 }
 
+// onUpdate publishes one pin write as it arrives.
+func (e *exporter) onUpdate(update client.DeviceUpdate) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.pub.PublishSingle(update.PinName, update.Value); err != nil {
+		e.logger.Error("failed to publish update", "error", err, "pin", update.PinName)
+	} else {
+		e.logger.Debug("real-time update", "pin", update.PinName, "value", update.Value)
+	}
+}
+
+// onStatusChange publishes a transition at once: online=0 alone when the
+// controller went away, online=1 and whatever has arrived since when it
+// came back. The client has already logged the transition and its reason.
+func (e *exporter) onStatusChange(client.StatusChange) {
+	e.publishAll()
+}
+
 // periodicReadings is what one interval publishes for a device: online, and
-// every periodic pin that has actually been received since connect. A pin not
+// every periodic pin that has actually been received since connect (or
+// since the controller last came back: going offline empties Pins). A pin not
 // yet heard from is left out rather than sent as zero (KB-1163).
 func periodicReadings(dev client.DeviceState) map[string]string {
 	online := "0"
-	if dev.CloudStatus == "ONLINE" {
+	if dev.Online() {
 		online = "1"
 	}
 	readings := map[string]string{"online": online}

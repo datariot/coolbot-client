@@ -52,6 +52,39 @@ coolbot-exporter
 | `-mqtt-prefix` | - | `farm/sensors/coolbot` | MQTT topic prefix |
 | `-interval` | - | `15s` | Publish interval |
 | `-log-level` | - | `info` | Log level (debug, info, warn, error) |
+| `-profile-refresh` | - | `60s` | How often the controller's online status is re-read from the cloud (`0` disables) |
+| `-stale-after` | - | `0` (off) | Treat a controller that has sent nothing for this long as offline |
+
+### When the controller goes away
+
+The exporter's own connection to the cloud says nothing about the controller:
+when the cooler loses power, that connection stays up. `online` follows the
+controller itself, by three signals, any one of which makes it `0`:
+
+1. **The cloud's notice.** `DEVICE_OFFLINE` marks it offline at once.
+2. **The profile.** Every `-profile-refresh` the device's `status` is re-read.
+3. **Silence** (off by default). With `-stale-after`, no pin write for that
+   long counts as offline, whatever the cloud says.
+
+While a controller is offline only `online=0` is published, at the moment of
+the transition and then every interval. The last readings are dropped, not
+repeated. A pin write from the controller brings it back (so does the cloud
+saying `ONLINE`, unless silence took it offline); after that only values
+received since the return are published, plus the cloud's stored settings
+(set point, thresholds) from the next profile re-read, as at startup. Every
+transition is logged at info with its reason (`cloud notification`,
+`profile status`, `staleness`, `hardware message`, `cloud connection lost`)
+and the silence that preceded it. Three profile re-reads in a row without an
+answer end the session and the exporter reconnects.
+
+To choose a `-stale-after`, run with `-log-level debug` for a few days and
+read the hourly `longest silence between hardware messages` lines; set it
+well above the longest one a healthy controller produced.
+
+Signals 1 and 2 follow the Blynk legacy server's behaviour and have not been
+seen from the vendor cloud yet: see
+[docs/PROTOCOL.md](docs/PROTOCOL.md#controller-presence). Prove them by
+unplugging the controller and watching the log.
 
 ## MQTT Topics
 
@@ -73,7 +106,7 @@ Data is published to `farm/sensors/coolbot/<attribute>` with plain float values:
 | `farm/sensors/coolbot/fins_sensor_error` | Fins sensor fault (> 0 = raised) | `0` |
 | `farm/sensors/coolbot/heater_error` | Heater fault (> 0 = raised) | `0` |
 | `farm/sensors/coolbot/rssi` | WiFi signal strength (dBm) | `-71` |
-| `farm/sensors/coolbot/online` | Cloud reports the controller connected | `1` |
+| `farm/sensors/coolbot/online` | Controller reachable (see "When the controller goes away") | `1` |
 
 Real-time pin changes also publish under the names in
 [docs/PROTOCOL.md](docs/PROTOCOL.md#virtual-pin-mapping); a pin the vendor
