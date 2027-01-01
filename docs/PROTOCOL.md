@@ -190,6 +190,38 @@ Notes from the Blynk legacy server source, all to be checked here:
 Pin v100 `offlineFlag` is in the vendor's pin table. Who writes it, and when,
 is unknown; the exporter does not use it.
 
+## Writing a Pin
+
+**Status: inferred, never captured and never tried.** Everything recorded
+from the vendor cloud so far is traffic it sends. This is how an app client
+of a Blynk legacy server changes a setting, and what `coolbot-mcp` does:
+
+```
+HARDWARE @<next id>: [dashId-deviceId·vw·pin·value]
+```
+
+- The body is the same four fields as the updates the cloud sends. Legacy
+  servers accept the first as `dashId-deviceId` or as a bare `dashId` (device
+  0). The client copies whichever form the cloud used in the last `HARDWARE`
+  it received, and uses `dashId-deviceId` before it has seen one.
+- The server stores the value in the project's pin storage and forwards it to
+  the device. **It answers nothing on success.** It answers
+  `RESPONSE @<same id>` only to refuse: 7 device not in network (offline),
+  2 or 11 illegal command, 6 not allowed, 1 quota.
+- Nothing in the protocol makes the device acknowledge. Whether the CoolBot
+  firmware writes a changed setting back (as a `HARDWARE` update the cloud
+  forwards) is unknown. `coolbot-mcp` requires that read-back to call a write
+  confirmed, within 0.05 °F for temperatures: the controller has been seen
+  holding 41.998 for a set point of 42.
+- Writes from another app session reach this one as command 25 (`APP_SYNC`),
+  not `HARDWARE`. The client does not act on them; a setting changed in the
+  vendor app is picked up from the pin storage at the next profile re-read.
+
+Which pins are settings is read off the vendor's `pinAssignments` names
+(`setTemp`, `tooHotTemp`, `tooColdTemp`, `powerOn`, `notifyOn`,
+`notifyEmailOn`, `notifySmsOn`, `notifyOnSetPointChange`, `finsSetTemp`,
+`heaterDelay`); none has been seen being written.
+
 ## Connection Lifecycle
 
 1. Establish WebSocket connection to `wss://cb.storeitcold.com/...`

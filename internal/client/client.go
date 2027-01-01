@@ -314,7 +314,8 @@ func (c *Client) nextMsgID() uint16 {
 }
 
 func (c *Client) sendBinary(ctx context.Context, data []byte) error {
-	c.logger.Debug("sending", "cmd", protocol.CommandName(data[0]), "hex", hex.EncodeToString(data[:min(len(data), 20)]))
+	// Header only: the body of a LOGIN is the email and the password hash.
+	c.logger.Debug("sending", "cmd", protocol.CommandName(data[0]), "hex", hex.EncodeToString(data[:min(len(data), protocol.HeaderSize)]))
 	conn := c.connection()
 	if conn == nil {
 		return fmt.Errorf("not connected")
