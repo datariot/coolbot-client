@@ -8,13 +8,11 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 
 	"github.com/datariot/coolbot-client/internal/client"
 	"github.com/datariot/coolbot-client/internal/metrics"
-	"github.com/datariot/coolbot-client/internal/protocol"
 )
 
 func main() {
@@ -105,7 +103,7 @@ func main() {
 		client.WithProfileRefresh(*profileRefresh),
 		client.WithStaleAfter(*staleAfter),
 	)
-	exp := &exporter{cb: cb, pub: publisher, logger: logger}
+	exp := metrics.NewExporter(cb, publisher, logger)
 
 	// Set up context with signal handling
 	ctx, cancel := context.WithCancel(context.Background())
@@ -124,12 +122,8 @@ func main() {
 
 	// Real-time pin updates, and online/offline transitions the moment
 	// they happen rather than at the next interval.
-	cb.OnUpdate(exp.onUpdate)
-	cb.OnStatusChange(exp.onStatusChange)
-
-	// Initial publish
-	logDevices(cb, logger)
-	exp.publishAll()
+	cb.OnUpdate(exp.OnUpdate)
+	cb.OnStatusChange(exp.OnStatusChange)
 
 	// Start periodic publish
 	ticker := time.NewTicker(*interval)
@@ -139,33 +133,10 @@ func main() {
 	// The first version of this logged one "listen error" and carried on
 	// publishing the zero-initialised device state every interval, for
 	// months — a dead socket must be a reconnect, never a quiet fact.
-	go func() {
-		backoff := 5 * time.Second
-		for {
-			err := cb.Listen(ctx)
-			if ctx.Err() != nil {
-				return
-			}
-			logger.Error("listen error; reconnecting", "error", err, "in", backoff)
-			cb.MarkDisconnected()
-			cb.Close()
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(backoff):
-			}
-			if err := cb.Connect(ctx); err != nil {
-				logger.Error("reconnect failed", "error", err)
-				if backoff < 5*time.Minute {
-					backoff *= 2
-				}
-				continue
-			}
-			backoff = 5 * time.Second
-			logDevices(cb, logger)
-			exp.publishAll()
-		}
-	}()
+	go cb.Run(ctx, func() {
+		logDevices(cb, logger)
+		exp.PublishAll()
+	})
 
 	logger.Info("started", "interval", *interval, "mqtt_broker", *mqttBroker, "prefix", *mqttPrefix,
 		"profile_refresh", *profileRefresh, "stale_after", *staleAfter)
@@ -174,7 +145,7 @@ func main() {
 	for {
 		select {
 		case <-ticker.C:
-			exp.publishAll()
+			exp.PublishAll()
 		case sig := <-sigCh:
 			logger.Info("received signal, shutting down", "signal", sig)
 			cancel()
@@ -191,86 +162,4 @@ func logDevices(cb *client.Client, logger *slog.Logger) {
 			"status", dev.StatusWord, "firmware", dev.FirmwareVersion,
 			"room_temp", dev.RoomTemp, "set_point", dev.SetPoint, "heater_on", dev.HeaterOn)
 	}
-}
-
-// periodicPins are the pins republished every interval, so a dashboard's
-// "last hour" window always has a value even when nothing changed.
-var periodicPins = []int{
-	protocol.PinRoomTemp, protocol.PinFinsTemp, protocol.PinStatus, protocol.PinSetPoint,
-	protocol.PinTooHotTemp, protocol.PinTooColdTemp, protocol.PinHeaterOn, protocol.PinPowerOn,
-	protocol.PinAlarmHot, protocol.PinAlarmCold, protocol.PinRoomSensorError,
-	protocol.PinFinsSensorError, protocol.PinHeaterError, protocol.PinRSSI,
-}
-
-// readingsPublisher is the part of the MQTT publisher the exporter uses.
-type readingsPublisher interface {
-	PublishReadings(readings map[string]string) error
-	PublishSingle(attribute, value string) error
-}
-
-// exporter turns client state into publishes. Its lock makes "read the
-// state, publish it" one step: the interval ticker, the pin updates and the
-// status transitions come from different goroutines, and without it a tick
-// that read the state just before an offline transition could publish the
-// old readings after the online=0.
-type exporter struct {
-	mu     sync.Mutex
-	cb     *client.Client
-	pub    readingsPublisher
-	logger *slog.Logger
-}
-
-// publishAll publishes every device's periodic readings: only online=0 for
-// a device that is not online.
-func (e *exporter) publishAll() {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for _, dev := range e.cb.GetDevices() {
-		readings := periodicReadings(dev)
-		if readings["online"] == "0" {
-			// The controller is unreachable (the cloud says so, it has gone
-			// silent, or we are not connected to the cloud): say so, and
-			// say nothing else. The last-known values are not readings.
-			readings = map[string]string{"online": "0"}
-		}
-		if err := e.pub.PublishReadings(readings); err != nil {
-			e.logger.Error("failed to publish metrics", "error", err, "device", dev.Name)
-		}
-	}
-}
-
-// onUpdate publishes one pin write as it arrives.
-func (e *exporter) onUpdate(update client.DeviceUpdate) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if err := e.pub.PublishSingle(update.PinName, update.Value); err != nil {
-		e.logger.Error("failed to publish update", "error", err, "pin", update.PinName)
-	} else {
-		e.logger.Debug("real-time update", "pin", update.PinName, "value", update.Value)
-	}
-}
-
-// onStatusChange publishes a transition at once: online=0 alone when the
-// controller went away, online=1 and whatever has arrived since when it
-// came back. The client has already logged the transition and its reason.
-func (e *exporter) onStatusChange(client.StatusChange) {
-	e.publishAll()
-}
-
-// periodicReadings is what one interval publishes for a device: online, and
-// every periodic pin that has actually been received since connect (or
-// since the controller last came back: going offline empties Pins). A pin not
-// yet heard from is left out rather than sent as zero (KB-1163).
-func periodicReadings(dev client.DeviceState) map[string]string {
-	online := "0"
-	if dev.Online() {
-		online = "1"
-	}
-	readings := map[string]string{"online": online}
-	for _, pin := range periodicPins {
-		if v, ok := dev.Pins[pin]; ok && v != "" {
-			readings[protocol.PinName(pin)] = v
-		}
-	}
-	return readings
 }

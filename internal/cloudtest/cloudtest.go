@@ -43,7 +43,34 @@ type Cloud struct {
 	answerProfiles  bool
 	profileRequests int
 	logins          int
+	writeMode       WriteMode
+	refuseStatus    uint16
+	echoAs          func(value string) string
+	writes          []Write
 }
+
+// Write is one pin write the client sent.
+type Write struct {
+	Target string
+	Pin    int
+	Value  string
+}
+
+// WriteMode is what the fake cloud and controller do with a pin write.
+type WriteMode int
+
+const (
+	// WriteEcho: the cloud stores the value and the controller writes the
+	// pin back. The default.
+	WriteEcho WriteMode = iota
+	// WriteStoreOnly: the cloud stores the value; the controller says
+	// nothing.
+	WriteStoreOnly
+	// WriteIgnore: nothing happens at all.
+	WriteIgnore
+	// WriteRefuse: the cloud answers with an error status.
+	WriteRefuse
+)
 
 // New starts a fake cloud whose controller is ONLINE, with a set point and
 // a too-hot threshold in the pin storage and (like the real profile) no
@@ -81,6 +108,37 @@ func (c *Cloud) AnswerProfiles(answer bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.answerProfiles = answer
+}
+
+// OnWrite sets how pin writes are treated. status is the response status
+// for WriteRefuse.
+func (c *Cloud) OnWrite(mode WriteMode, status uint16) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.writeMode = mode
+	c.refuseStatus = status
+}
+
+// EchoAs sets what the controller writes back for a written value (the real
+// one has been seen holding 41.998 for a set point of 42).
+func (c *Cloud) EchoAs(fn func(value string) string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.echoAs = fn
+}
+
+// Writes is every pin write received so far.
+func (c *Cloud) Writes() []Write {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]Write{}, c.writes...)
+}
+
+// SetStored sets a pin's value in the cloud's pin storage.
+func (c *Cloud) SetStored(pin int, value string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pinsStorage[fmt.Sprintf("%d-v%d", DeviceID, pin)] = value
 }
 
 // ProfileRequests is how many LOAD_PROFILE_GZIPPED requests have arrived.
@@ -178,6 +236,33 @@ func (c *Cloud) serve(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			reply = append(protocol.FormatMessage(protocol.CmdLoadProfileGZ, msg.MessageID), body...)
+		case protocol.CmdHardware:
+			if len(msg.Params) < 4 || msg.Params[1] != "vw" {
+				continue
+			}
+			pin, err := strconv.Atoi(msg.Params[2])
+			if err != nil {
+				continue
+			}
+			value := msg.Params[3]
+			c.mu.Lock()
+			c.writes = append(c.writes, Write{Target: msg.Params[0], Pin: pin, Value: value})
+			mode, status, echoAs := c.writeMode, c.refuseStatus, c.echoAs
+			if mode == WriteEcho || mode == WriteStoreOnly {
+				c.pinsStorage[fmt.Sprintf("%d-v%d", DeviceID, pin)] = value
+			}
+			c.mu.Unlock()
+			switch mode {
+			case WriteEcho:
+				if echoAs != nil {
+					value = echoAs(value)
+				}
+				reply = protocol.FormatMessage(protocol.CmdHardware, 7778, target(), "vw", strconv.Itoa(pin), value)
+			case WriteRefuse:
+				reply = protocol.FormatResponse(msg.MessageID, status)
+			default:
+				continue
+			}
 		default:
 			continue
 		}

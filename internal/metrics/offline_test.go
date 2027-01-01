@@ -1,4 +1,4 @@
-package main
+package metrics
 
 import (
 	"context"
@@ -62,12 +62,12 @@ type rig struct {
 	cloud *cloudtest.Cloud
 	cb    *client.Client
 	pub   *fakePublisher
-	exp   *exporter
+	exp   *Exporter
 }
 
 // startRig wires a client on a fake cloud to an exporter with a fake
 // publisher, the way main does, without the interval ticker: tests call
-// publishAll for a tick.
+// PublishAll for a tick.
 func startRig(t *testing.T, opts ...client.Option) *rig {
 	t.Helper()
 	cloud := cloudtest.New(t)
@@ -75,15 +75,15 @@ func startRig(t *testing.T, opts ...client.Option) *rig {
 	opts = append([]client.Option{client.WithURL(cloud.URL()), client.WithLogger(logger), client.WithProfileRefresh(0)}, opts...)
 	cb := client.New("owner@example.com", "not-a-real-password", opts...)
 	pub := &fakePublisher{}
-	exp := &exporter{cb: cb, pub: pub, logger: logger}
+	exp := NewExporter(cb, pub, logger)
 	ctx, cancel := context.WithCancel(context.Background())
 	if err := cb.Connect(ctx); err != nil {
 		cancel()
 		t.Fatalf("connect: %v", err)
 	}
-	cb.OnUpdate(exp.onUpdate)
-	cb.OnStatusChange(exp.onStatusChange)
-	exp.publishAll()
+	cb.OnUpdate(exp.OnUpdate)
+	cb.OnStatusChange(exp.OnStatusChange)
+	exp.PublishAll()
 	go cb.Listen(ctx)
 	t.Cleanup(func() {
 		cancel()
@@ -117,7 +117,7 @@ func (r *rig) healthy() {
 	r.cloud.SendHardware(protocol.PinRoomTemp, "41.5")
 	r.cloud.SendHardware(protocol.PinFinsTemp, "39.2")
 	r.waitLast("fins reading", map[string]string{"frost_temp": "39.2"})
-	r.exp.publishAll()
+	r.exp.PublishAll()
 	want := map[string]string{"online": "1", "room_temp": "41.5", "frost_temp": "39.2", "set_point": "41.998", "too_hot_temp": "45"}
 	if got := r.pub.last(); !reflect.DeepEqual(got, want) {
 		r.t.Fatalf("healthy tick = %v, want %v", got, want)
@@ -130,7 +130,7 @@ func (r *rig) assertOfflineTicks() {
 	r.t.Helper()
 	before := len(r.pub.all())
 	for i := 0; i < 3; i++ {
-		r.exp.publishAll()
+		r.exp.PublishAll()
 	}
 	for _, m := range r.pub.all()[before:] {
 		if !reflect.DeepEqual(m, map[string]string{"online": "0"}) {
@@ -159,7 +159,7 @@ func TestOfflineNoticePublishesOnline0AtOnce(t *testing.T) {
 	if got, want := all[len(all)-2], (map[string]string{"online": "1", "room_temp": "58.3"}); !reflect.DeepEqual(got, want) {
 		t.Fatalf("return published %v, want %v", got, want)
 	}
-	r.exp.publishAll()
+	r.exp.PublishAll()
 	if got, want := r.pub.last(), (map[string]string{"online": "1", "room_temp": "58.3"}); !reflect.DeepEqual(got, want) {
 		t.Fatalf("tick after return = %v, want %v", got, want)
 	}
@@ -196,7 +196,7 @@ func TestSilenceAloneKeepsPublishingByDefault(t *testing.T) {
 	r := startRig(t)
 	r.healthy()
 	time.Sleep(300 * time.Millisecond)
-	r.exp.publishAll()
+	r.exp.PublishAll()
 	if got := r.pub.last(); got["online"] != "1" || got["room_temp"] != "41.5" {
 		t.Fatalf("tick = %v", got)
 	}

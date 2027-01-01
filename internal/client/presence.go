@@ -114,6 +114,7 @@ func (c *Client) transition(state *DeviceState, reason string, change func()) *S
 		state.OfflineReason = reason
 		state.offlineSince = now
 		state.Pins = make(map[int]string)
+		state.PinSeen = make(map[int]PinSeen)
 		c.logger.Info("controller offline", "device", state.Name, "id", state.ID, "reason", reason,
 			"silence", silence.Round(time.Millisecond), "stale_after", c.staleAfter)
 	}
@@ -295,6 +296,7 @@ func (c *Client) handleProfileRefresh(msg *protocol.Message) {
 	c.refreshPending = false
 	c.refreshMisses = 0
 	c.profile = profile
+	c.profileGen++
 	for _, dash := range profile.Dashboards {
 		for _, dev := range dash.Devices {
 			state, ok := c.devices[dev.ID]
@@ -318,7 +320,7 @@ func (c *Client) handleProfileRefresh(msg *protocol.Message) {
 			}
 			if state.Online() {
 				// The cloud's stored pin values, as at connect, for pins
-				// not heard from directly. Never over a received value.
+				// the controller has not sent. Never over a received value.
 				c.fillFromPinsStorage(state, dash)
 			}
 		}
@@ -327,19 +329,25 @@ func (c *Client) handleProfileRefresh(msg *protocol.Message) {
 	c.dispatch(changes)
 }
 
-// fillFromPinsStorage sets the pins the device state lacks from the
-// dashboard's pin storage. The caller holds c.mu.
+// fillFromPinsStorage takes the dashboard's stored value for every pin the
+// controller has not sent since it was last seen online: a pin missing from
+// the state, or one whose value is itself a stored value (so a setting
+// changed in the vendor app shows up here without waiting for the
+// controller to repeat it). The caller holds c.mu.
 func (c *Client) fillFromPinsStorage(state *DeviceState, dash Dashboard) {
 	for key, val := range dash.PinsStorage {
 		var devID, pin int
 		if _, err := fmt.Sscanf(key, "%d-v%d", &devID, &pin); err != nil || devID != state.ID {
 			continue
 		}
-		if _, heard := state.Pins[pin]; heard {
+		if state.PinSeen[pin].FromController {
+			continue
+		}
+		if old, have := state.Pins[pin]; have && old == val {
 			continue
 		}
 		last := state.LastUpdate
-		c.applyPinValue(state, pin, val)
+		c.applyPinValue(state, pin, val, false)
 		state.LastUpdate = last
 	}
 }

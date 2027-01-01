@@ -30,7 +30,9 @@ const (
 type Client struct {
 	server      string
 	credentials *protocol.Credentials
+	connMu      sync.Mutex // guards conn: writes come from other goroutines than the one that reconnects
 	conn        *websocket.Conn
+	connected   atomic.Bool
 	msgID       atomic.Uint32
 	logger      *slog.Logger
 
@@ -49,6 +51,9 @@ type Client struct {
 	refreshPending  bool
 	refreshID       uint16
 	refreshMisses   int
+	profileGen      int  // profiles loaded, at connect or by re-read
+	bareTarget      bool // the cloud addresses HARDWARE with "dashId", not "dashId-deviceId"
+	writes          map[uint16]*pendingWrite
 }
 
 // DeviceState holds the current state of a CoolBot device.
@@ -100,7 +105,11 @@ type DeviceState struct {
 	// storage omits the live readings (room, fins, status), so at connect
 	// the typed fields above read zero for them, and publishing that zero
 	// would put a 0 °F room on the dashboard (KB-1163).
-	Pins       map[int]string
+	Pins map[int]string
+	// PinSeen says, for each entry of Pins, when it arrived and whether the
+	// controller sent it (a HARDWARE message) or it is the cloud's stored
+	// value from the profile.
+	PinSeen    map[int]PinSeen
 	LastUpdate time.Time
 
 	offlineSince  time.Time
@@ -108,13 +117,23 @@ type DeviceState struct {
 	hardwareCount int           // HARDWARE messages since the last report
 }
 
-// copy returns the state with its own Pins map, so a caller reading it
+// PinSeen is where and when a pin value came from.
+type PinSeen struct {
+	At             time.Time
+	FromController bool
+}
+
+// copy returns the state with its own Pins maps, so a caller reading it
 // outside the lock does not race the listener writing the original.
 func (d *DeviceState) copy() DeviceState {
 	out := *d
 	out.Pins = make(map[int]string, len(d.Pins))
 	for pin, v := range d.Pins {
 		out.Pins[pin] = v
+	}
+	out.PinSeen = make(map[int]PinSeen, len(d.PinSeen))
+	for pin, v := range d.PinSeen {
+		out.PinSeen[pin] = v
 	}
 	return out
 }
@@ -198,6 +217,7 @@ func New(email, password string, opts ...Option) *Client {
 		silenceReport:  time.Hour,
 		refreshNow:     make(chan struct{}, 1),
 		seenUnhandled:  make(map[byte]bool),
+		writes:         make(map[uint16]*pendingWrite),
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -247,7 +267,9 @@ func (c *Client) Connect(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
+	c.connMu.Lock()
 	c.conn = conn
+	c.connMu.Unlock()
 
 	// Send LOGIN
 	if err := c.login(ctx); err != nil {
@@ -261,16 +283,30 @@ func (c *Client) Connect(ctx context.Context) error {
 		return err
 	}
 
+	c.connected.Store(true)
 	c.logger.Info("connected", "email", c.credentials.Email)
 	return nil
 }
 
+// Connected reports whether the client has a session with the cloud. It
+// says nothing about the controller: see DeviceState.Online.
+func (c *Client) Connected() bool {
+	return c.connected.Load()
+}
+
 // Close closes the connection.
 func (c *Client) Close() error {
-	if c.conn != nil {
-		return c.conn.Close(websocket.StatusNormalClosure, "")
+	c.connected.Store(false)
+	if conn := c.connection(); conn != nil {
+		return conn.Close(websocket.StatusNormalClosure, "")
 	}
 	return nil
+}
+
+func (c *Client) connection() *websocket.Conn {
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	return c.conn
 }
 
 func (c *Client) nextMsgID() uint16 {
@@ -279,14 +315,18 @@ func (c *Client) nextMsgID() uint16 {
 
 func (c *Client) sendBinary(ctx context.Context, data []byte) error {
 	c.logger.Debug("sending", "cmd", protocol.CommandName(data[0]), "hex", hex.EncodeToString(data[:min(len(data), 20)]))
-	return c.conn.Write(ctx, websocket.MessageBinary, data)
+	conn := c.connection()
+	if conn == nil {
+		return fmt.Errorf("not connected")
+	}
+	return conn.Write(ctx, websocket.MessageBinary, data)
 }
 
 func (c *Client) receiveBinary(ctx context.Context) (*protocol.Message, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, ReadTimeout)
 	defer cancel()
 
-	_, data, err := c.conn.Read(ctx)
+	_, data, err := c.connection().Read(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -372,6 +412,7 @@ func (c *Client) loadProfile(ctx context.Context) error {
 	c.initDeviceStates()
 	c.refreshPending = false
 	c.refreshMisses = 0
+	c.profileGen++
 	c.mu.Unlock()
 
 	c.logger.Info("profile loaded", "dashboards", len(profile.Dashboards))
@@ -432,7 +473,7 @@ func (c *Client) initDeviceStates() {
 					continue
 				}
 				if devID == dev.ID {
-					c.applyPinValue(state, pin, val)
+					c.applyPinValue(state, pin, val, false)
 				}
 			}
 
@@ -441,11 +482,17 @@ func (c *Client) initDeviceStates() {
 	}
 }
 
-func (c *Client) applyPinValue(state *DeviceState, pin int, value string) {
+// applyPinValue records a pin value. fromController is true for a HARDWARE
+// message and false for the cloud's stored value from a profile.
+func (c *Client) applyPinValue(state *DeviceState, pin int, value string, fromController bool) {
 	if state.Pins == nil {
 		state.Pins = make(map[int]string)
 	}
+	if state.PinSeen == nil {
+		state.PinSeen = make(map[int]PinSeen)
+	}
 	state.Pins[pin] = value
+	state.PinSeen[pin] = PinSeen{At: time.Now(), FromController: fromController}
 	switch pin {
 	case protocol.PinRoomTemp:
 		state.RoomTemp, _ = strconv.ParseFloat(value, 64)
@@ -570,7 +617,7 @@ func (c *Client) Listen(ctx context.Context) error {
 	}()
 
 	for {
-		_, data, err := c.conn.Read(ctx)
+		_, data, err := c.connection().Read(ctx)
 		if err != nil {
 			if parent.Err() != nil {
 				return parent.Err()
@@ -645,8 +692,15 @@ func (c *Client) handleMessage(msg *protocol.Message) {
 func (c *Client) handleResponse(msg *protocol.Message) {
 	c.mu.RLock()
 	refused := c.refreshPending && msg.MessageID == c.refreshID && msg.Status() != protocol.StatusOK
+	write := c.writes[msg.MessageID]
 	c.mu.RUnlock()
 	switch {
+	case write != nil:
+		// The cloud's answer to a pin write we sent.
+		select {
+		case write.response <- msg.Status():
+		default:
+		}
 	case refused:
 		// Left pending: the next tick counts it as a miss.
 		c.logger.Warn("profile refresh refused", "status", msg.Status())
@@ -681,6 +735,8 @@ func (c *Client) handleHardware(msg *protocol.Message) {
 	// A pin write comes from the controller, so it is proof of life: it
 	// brings the device back online whatever took it offline.
 	states, exact := c.targets(msg.Params[0])
+	_, _, hasDevice := parseTarget(msg.Params[0])
+	c.bareTarget = !hasDevice
 	for _, state := range states {
 		if exact {
 			deviceID = state.ID
@@ -696,7 +752,15 @@ func (c *Client) handleHardware(msg *protocol.Message) {
 		}))
 		state.LastHardware = now
 		state.hardwareCount++
-		c.applyPinValue(state, pin, value)
+		c.applyPinValue(state, pin, value, true)
+		for _, w := range c.writes {
+			if w.deviceID == state.ID && w.pin == pin {
+				select {
+				case w.echo <- value:
+				default:
+				}
+			}
+		}
 	}
 	callbacks := append([]func(DeviceUpdate){}, c.callbacks...)
 	c.mu.Unlock()
