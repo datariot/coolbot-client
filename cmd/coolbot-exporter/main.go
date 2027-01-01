@@ -13,7 +13,6 @@ import (
 
 	"github.com/datariot/coolbot-client/internal/client"
 	"github.com/datariot/coolbot-client/internal/metrics"
-	"github.com/datariot/coolbot-client/internal/protocol"
 )
 
 func main() {
@@ -33,6 +32,12 @@ func main() {
 		// General options
 		interval = flag.Duration("interval", 15*time.Second, "Publish interval")
 		logLevel = flag.String("log-level", "info", "Log level (debug, info, warn, error)")
+
+		// Controller presence
+		profileRefresh = flag.Duration("profile-refresh", client.DefaultProfileRefresh,
+			"How often to re-read the controller's online status from the cloud (0 disables)")
+		staleAfter = flag.Duration("stale-after", 0,
+			"Treat a controller that has sent nothing for this long as offline (0 disables)")
 	)
 	flag.Parse()
 
@@ -95,7 +100,10 @@ func main() {
 	cb := client.New(*email, *password,
 		client.WithServer(*server),
 		client.WithLogger(logger),
+		client.WithProfileRefresh(*profileRefresh),
+		client.WithStaleAfter(*staleAfter),
 	)
+	exp := metrics.NewExporter(cb, publisher, logger)
 
 	// Set up context with signal handling
 	ctx, cancel := context.WithCancel(context.Background())
@@ -112,19 +120,10 @@ func main() {
 	}
 	defer cb.Close()
 
-	// Register callback for real-time updates
-	cb.OnUpdate(func(update client.DeviceUpdate) {
-		// Publish individual pin updates to MQTT immediately
-		if err := publisher.PublishSingle(update.PinName, update.Value); err != nil {
-			logger.Error("failed to publish update", "error", err, "pin", update.PinName)
-		} else {
-			logger.Debug("real-time update", "pin", update.PinName, "value", update.Value)
-		}
-	})
-
-	// Initial publish
-	logDevices(cb, logger)
-	publishMetrics(cb, publisher, logger)
+	// Real-time pin updates, and online/offline transitions the moment
+	// they happen rather than at the next interval.
+	cb.OnUpdate(exp.OnUpdate)
+	cb.OnStatusChange(exp.OnStatusChange)
 
 	// Start periodic publish
 	ticker := time.NewTicker(*interval)
@@ -134,41 +133,19 @@ func main() {
 	// The first version of this logged one "listen error" and carried on
 	// publishing the zero-initialised device state every interval, for
 	// months — a dead socket must be a reconnect, never a quiet fact.
-	go func() {
-		backoff := 5 * time.Second
-		for {
-			err := cb.Listen(ctx)
-			if ctx.Err() != nil {
-				return
-			}
-			logger.Error("listen error; reconnecting", "error", err, "in", backoff)
-			cb.MarkDisconnected()
-			cb.Close()
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(backoff):
-			}
-			if err := cb.Connect(ctx); err != nil {
-				logger.Error("reconnect failed", "error", err)
-				if backoff < 5*time.Minute {
-					backoff *= 2
-				}
-				continue
-			}
-			backoff = 5 * time.Second
-			logDevices(cb, logger)
-			publishMetrics(cb, publisher, logger)
-		}
-	}()
+	go cb.Run(ctx, func() {
+		logDevices(cb, logger)
+		exp.PublishAll()
+	})
 
-	logger.Info("started", "interval", *interval, "mqtt_broker", *mqttBroker, "prefix", *mqttPrefix)
+	logger.Info("started", "interval", *interval, "mqtt_broker", *mqttBroker, "prefix", *mqttPrefix,
+		"profile_refresh", *profileRefresh, "stale_after", *staleAfter)
 
 	// Main loop
 	for {
 		select {
 		case <-ticker.C:
-			publishMetrics(cb, publisher, logger)
+			exp.PublishAll()
 		case sig := <-sigCh:
 			logger.Info("received signal, shutting down", "signal", sig)
 			cancel()
@@ -181,49 +158,8 @@ func main() {
 // whether the cloud can reach them. `online=0` on the wire is this status.
 func logDevices(cb *client.Client, logger *slog.Logger) {
 	for _, dev := range cb.GetDevices() {
-		logger.Info("device", "id", dev.ID, "name", dev.Name, "cloud_status", dev.CloudStatus,
+		logger.Info("device", "id", dev.ID, "name", dev.Name, "cloud_status", dev.CloudStatus, "online", dev.Online(),
 			"status", dev.StatusWord, "firmware", dev.FirmwareVersion,
 			"room_temp", dev.RoomTemp, "set_point", dev.SetPoint, "heater_on", dev.HeaterOn)
 	}
-}
-
-// periodicPins are the pins republished every interval, so a dashboard's
-// "last hour" window always has a value even when nothing changed.
-var periodicPins = []int{
-	protocol.PinRoomTemp, protocol.PinFinsTemp, protocol.PinStatus, protocol.PinSetPoint,
-	protocol.PinTooHotTemp, protocol.PinTooColdTemp, protocol.PinHeaterOn, protocol.PinPowerOn,
-	protocol.PinAlarmHot, protocol.PinAlarmCold, protocol.PinRoomSensorError,
-	protocol.PinFinsSensorError, protocol.PinHeaterError, protocol.PinRSSI,
-}
-
-func publishMetrics(cb *client.Client, publisher *metrics.Publisher, logger *slog.Logger) {
-	for _, dev := range cb.GetDevices() {
-		readings := periodicReadings(dev)
-		if readings["online"] == "0" {
-			// The cloud says the controller is unreachable (or we are not
-			// connected to the cloud): say so, and say nothing else. The
-			// last-known values are not readings.
-			readings = map[string]string{"online": "0"}
-		}
-		if err := publisher.PublishReadings(readings); err != nil {
-			logger.Error("failed to publish metrics", "error", err, "device", dev.Name)
-		}
-	}
-}
-
-// periodicReadings is what one interval publishes for a device: online, and
-// every periodic pin that has actually been received since connect. A pin not
-// yet heard from is left out rather than sent as zero (KB-1163).
-func periodicReadings(dev client.DeviceState) map[string]string {
-	online := "0"
-	if dev.CloudStatus == "ONLINE" {
-		online = "1"
-	}
-	readings := map[string]string{"online": online}
-	for _, pin := range periodicPins {
-		if v, ok := dev.Pins[pin]; ok && v != "" {
-			readings[protocol.PinName(pin)] = v
-		}
-	}
-	return readings
 }

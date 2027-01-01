@@ -153,6 +153,75 @@ in either; the exporter publishes them as `pin_<n>`.
 }
 ```
 
+## Controller Presence
+
+**Status: not yet observed on the vendor cloud.** Nothing in this section
+comes from captured traffic, except that the profile's device object has
+`status` and `disconnectTime` (above). The rest is how the open-source Blynk
+legacy server behaves, which this cloud is a customised copy of. The client
+handles all of it and logs what actually arrives; confirm by unplugging the
+controller with the exporter at `-log-level debug`.
+
+| Signal | Wire form | Source |
+|--------|-----------|--------|
+| Device dropped | command 71 `DEVICE_OFFLINE`, message id 0, body `dashId-deviceId` | Blynk legacy (assumed) |
+| Device logged in | command 4 `HARDWARE_CONNECTED`, body `dashId-deviceId` | Blynk legacy (assumed) |
+| Device dropped, old servers | `RESPONSE` with status 18, message id 0, no device named | Blynk legacy (assumed) |
+| Cloud's record | profile device `status` `ONLINE`/`OFFLINE`, `disconnectTime` (ms) | `status` field captured; that it turns `OFFLINE` during a session is assumed |
+
+Notes from the Blynk legacy server source, all to be checked here:
+
+- The server notices a controller that lost power only by its heartbeat: it
+  drops a device idle for about 2.3 x `heartbeatInterval` (10 s here, so about
+  23 s). Until then nothing says offline.
+- It may send **no** `DEVICE_OFFLINE` to app clients: when the project has a
+  notification widget set to notify on offline, it sends a push notification
+  instead. So the notice cannot be the only signal; the profile re-read is
+  what the exporter relies on.
+- `LOAD_PROFILE_GZIPPED` may be sent again on a live connection; the answer
+  has the request's message id and command 24. Other messages can arrive
+  before it.
+- `HARDWARE` on an app connection is a write made by the controller. A write
+  made by another app session arrives as command 25 (`APP_SYNC`), so a
+  `HARDWARE` message is taken as proof the controller is alive.
+- The first `HARDWARE` parameter may be `dashId-deviceId` rather than the
+  bare `dashId` shown above; the client accepts both.
+
+Pin v100 `offlineFlag` is in the vendor's pin table. Who writes it, and when,
+is unknown; the exporter does not use it.
+
+## Writing a Pin
+
+**Status: inferred, never captured and never tried.** Everything recorded
+from the vendor cloud so far is traffic it sends. This is how an app client
+of a Blynk legacy server changes a setting, and what `coolbot-mcp` does:
+
+```
+HARDWARE @<next id>: [dashId-deviceId·vw·pin·value]
+```
+
+- The body is the same four fields as the updates the cloud sends. Legacy
+  servers accept the first as `dashId-deviceId` or as a bare `dashId` (device
+  0). The client copies whichever form the cloud used in the last `HARDWARE`
+  it received, and uses `dashId-deviceId` before it has seen one.
+- The server stores the value in the project's pin storage and forwards it to
+  the device. **It answers nothing on success.** It answers
+  `RESPONSE @<same id>` only to refuse: 7 device not in network (offline),
+  2 or 11 illegal command, 6 not allowed, 1 quota.
+- Nothing in the protocol makes the device acknowledge. Whether the CoolBot
+  firmware writes a changed setting back (as a `HARDWARE` update the cloud
+  forwards) is unknown. `coolbot-mcp` requires that read-back to call a write
+  confirmed, within 0.05 °F for temperatures: the controller has been seen
+  holding 41.998 for a set point of 42.
+- Writes from another app session reach this one as command 25 (`APP_SYNC`),
+  not `HARDWARE`. The client does not act on them; a setting changed in the
+  vendor app is picked up from the pin storage at the next profile re-read.
+
+Which pins are settings is read off the vendor's `pinAssignments` names
+(`setTemp`, `tooHotTemp`, `tooColdTemp`, `powerOn`, `notifyOn`,
+`notifyEmailOn`, `notifySmsOn`, `notifyOnSetPointChange`, `finsSetTemp`,
+`heaterDelay`); none has been seen being written.
+
 ## Connection Lifecycle
 
 1. Establish WebSocket connection to `wss://cb.storeitcold.com/...`

@@ -12,7 +12,7 @@ import (
 func TestStatusWordDoesNotClobberCloudStatus(t *testing.T) {
 	c := New("e", "p")
 	state := &DeviceState{CloudStatus: "ONLINE"}
-	c.applyPinValue(state, protocol.PinStatus, "Hot")
+	c.applyPinValue(state, protocol.PinStatus, "Hot", true)
 	if state.CloudStatus != "ONLINE" {
 		t.Fatalf("cloud status = %q, want ONLINE", state.CloudStatus)
 	}
@@ -32,7 +32,7 @@ func TestPinsLandInTheirVendorFields(t *testing.T) {
 		protocol.PinTooColdTemp: "38",
 		protocol.PinNotifyOn:    "1", // alerts flag: no field, must not land anywhere
 	} {
-		c.applyPinValue(state, pin, v)
+		c.applyPinValue(state, pin, v, true)
 	}
 	if state.FrostTemp != 56.5 || state.HeaterOn != 1 || state.PowerOn != 1 ||
 		state.TooHotTemp != 45 || state.TooColdTemp != 38 {

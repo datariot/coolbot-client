@@ -15,6 +15,7 @@ tasks:
     cmds:
       - mkdir -p {{.BIN_DIR}}
       - go build -o {{.BIN_DIR}}/{{.BINARY}} ./cmd/coolbot-exporter
+      - go build -o {{.BIN_DIR}}/coolbot-mcp ./cmd/coolbot-mcp
 
   run:
     desc: Build and run the exporter
@@ -26,6 +27,12 @@ tasks:
     desc: Run tests
     cmds:
       - go test -v ./...
+
+  mcp:
+    desc: Build and run the MCP server over stdio
+    deps: [build]
+    cmds:
+      - ./{{.BIN_DIR}}/coolbot-mcp
 
   clean:
     desc: Remove build artifacts
